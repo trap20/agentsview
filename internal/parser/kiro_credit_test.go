@@ -275,3 +275,95 @@ func TestKiroProviderFingerprintIncludesCompanionMetering(t *testing.T) {
 		"companion metering change must alter fingerprint")
 	assert.GreaterOrEqual(t, after.MTimeNS, before.MTimeNS)
 }
+
+func TestKiroLegacyParseStampsCompositeFingerprint(t *testing.T) {
+	// Companion metering is folded into Fingerprint. Parse must stamp the
+	// composite size/mtime/hash onto Session.File so discovery freshness and
+	// dropUnchanged use the same values (not JSONL-only size/mtime).
+	root := t.TempDir()
+	sessionID := "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee"
+	jsonlPath := filepath.Join(root, sessionID+".jsonl")
+	writeSourceFile(t, jsonlPath, kiroProviderJSONLFixture("hello"))
+	metaPath := filepath.Join(root, sessionID+".json")
+	writeSourceFile(t, metaPath, `{
+		"session_id": "`+sessionID+`",
+		"cwd": "/tmp/proj",
+		"created_at": "2026-01-01T00:00:00Z",
+		"updated_at": "2026-01-01T00:01:00Z",
+		"session_state": {
+			"conversation_metadata": {
+				"user_turn_metadatas": [
+					{"metering_usage": [{"value": 0.04, "unit": "credit"}]}
+				]
+			}
+		}
+	}`)
+
+	jsonlInfo, err := os.Stat(jsonlPath)
+	require.NoError(t, err)
+	metaInfo, err := os.Stat(metaPath)
+	require.NoError(t, err)
+
+	provider, ok := NewProvider(AgentKiro, ProviderConfig{Roots: []string{root}})
+	require.True(t, ok)
+	source, ok, err := provider.FindSource(context.Background(), FindSourceRequest{
+		StoredFilePath: jsonlPath,
+	})
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	fp, err := provider.Fingerprint(context.Background(), source)
+	require.NoError(t, err)
+	require.NotEmpty(t, fp.Hash)
+	// Composite size = JSONL + companion; must exceed JSONL alone.
+	assert.Equal(t, jsonlInfo.Size()+metaInfo.Size(), fp.Size)
+
+	outcome, err := provider.Parse(context.Background(), ParseRequest{
+		Source:      source,
+		Fingerprint: fp,
+	})
+	require.NoError(t, err)
+	require.Len(t, outcome.Results, 1)
+	file := outcome.Results[0].Result.Session.File
+	assert.Equal(t, fp.Size, file.Size, "must stamp composite fingerprint size")
+	assert.Equal(t, fp.MTimeNS, file.Mtime, "must stamp composite fingerprint mtime")
+	assert.Equal(t, fp.Hash, file.Hash, "must stamp composite fingerprint hash")
+	require.Len(t, outcome.Results[0].Result.UsageEvents, 1)
+	assert.Equal(t, int64(800), outcome.Results[0].Result.UsageEvents[0].Cost.Microdollars)
+
+	// After metering-only companion change, parse with the new fingerprint
+	// must emit updated usage and stamp the new composite metadata.
+	time.Sleep(10 * time.Millisecond)
+	writeSourceFile(t, metaPath, `{
+		"session_id": "`+sessionID+`",
+		"cwd": "/tmp/proj",
+		"created_at": "2026-01-01T00:00:00Z",
+		"updated_at": "2026-01-01T00:02:00Z",
+		"session_state": {
+			"conversation_metadata": {
+				"user_turn_metadatas": [
+					{"metering_usage": [{"value": 0.10, "unit": "credit"}]}
+				]
+			}
+		}
+	}`)
+	later := time.Now().Add(time.Second)
+	require.NoError(t, os.Chtimes(metaPath, later, later))
+
+	fp2, err := provider.Fingerprint(context.Background(), source)
+	require.NoError(t, err)
+	assert.NotEqual(t, fp.Hash, fp2.Hash)
+
+	outcome2, err := provider.Parse(context.Background(), ParseRequest{
+		Source:      source,
+		Fingerprint: fp2,
+	})
+	require.NoError(t, err)
+	require.Len(t, outcome2.Results, 1)
+	file2 := outcome2.Results[0].Result.Session.File
+	assert.Equal(t, fp2.Size, file2.Size)
+	assert.Equal(t, fp2.MTimeNS, file2.Mtime)
+	assert.Equal(t, fp2.Hash, file2.Hash)
+	require.Len(t, outcome2.Results[0].Result.UsageEvents, 1)
+	assert.Equal(t, int64(2000), outcome2.Results[0].Result.UsageEvents[0].Cost.Microdollars)
+}

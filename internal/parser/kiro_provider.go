@@ -234,9 +234,9 @@ func (p *kiroProvider) parseSQLiteSession(
 			SkipReason:        SkipNoSession,
 		}, nil
 	}
-	if fingerprint.Hash != "" {
-		sess.File.Hash = fingerprint.Hash
-	}
+	// Stamp the composite fingerprint so freshness compares match
+	// Fingerprint() (SQLite row size/mtime, or JSONL+companion).
+	applyKiroSessionFingerprint(sess, fingerprint)
 	return ParseOutcome{
 		Results: []ParseResultOutcome{{
 			Result: ParseResult{
@@ -271,9 +271,9 @@ func (p *kiroProvider) parseLegacyJSONL(
 			SkipReason:        SkipNoSession,
 		}, nil
 	}
-	if fingerprint.Hash != "" {
-		sess.File.Hash = fingerprint.Hash
-	}
+	// Use composite fingerprint (JSONL + companion metering) so discovery
+	// freshness and dropUnchanged stay aligned when only metering changes.
+	applyKiroSessionFingerprint(sess, fingerprint)
 	return ParseOutcome{
 		Results: []ParseResultOutcome{{
 			Result: ParseResult{
@@ -285,6 +285,26 @@ func (p *kiroProvider) parseLegacyJSONL(
 		}},
 		ResultSetComplete: true,
 	}, nil
+}
+
+// applyKiroSessionFingerprint stamps size/mtime/hash from the provider
+// fingerprint onto the parsed session file info. Companion metering is
+// folded into Fingerprint; without stamping size and mtime, the DB keeps
+// JSONL-only values while the skip path uses composite ones, and mtime-only
+// UnchangedResult policy can drop metering-only re-parses.
+func applyKiroSessionFingerprint(sess *ParsedSession, fingerprint SourceFingerprint) {
+	if sess == nil {
+		return
+	}
+	if fingerprint.Size > 0 {
+		sess.File.Size = fingerprint.Size
+	}
+	if fingerprint.MTimeNS > 0 {
+		sess.File.Mtime = fingerprint.MTimeNS
+	}
+	if fingerprint.Hash != "" {
+		sess.File.Hash = fingerprint.Hash
+	}
 }
 
 type kiroSourceKind uint8
@@ -857,7 +877,9 @@ func kiroProviderCapabilities() Capabilities {
 			AggregateUsageEvents: CapabilitySupported,
 		},
 		Sync: ProviderSyncSemantics{
-			UnchangedResults: UnchangedResultMTime,
+			// Hash is required so companion metering rewrites that only change
+			// the composite hash (coarse mtime) still re-sync usage events.
+			UnchangedResults: UnchangedResultMTimeAndHash,
 		},
 	}
 }
