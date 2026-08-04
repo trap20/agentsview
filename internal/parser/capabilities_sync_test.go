@@ -44,7 +44,7 @@ func TestProviderSyncSemanticsDeclarations(t *testing.T) {
 			UnchangedResults: UnchangedResultMTime,
 		},
 		AgentKiro: {
-			UnchangedResults: UnchangedResultMTime,
+			UnchangedResults: UnchangedResultMTimeAndHash,
 		},
 		AgentTrae: {
 			UnchangedResults: UnchangedResultMTimeAndHash,

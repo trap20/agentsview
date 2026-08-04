@@ -368,7 +368,13 @@ const projectIdentityRemoteScrubCompletedKey = "project_identity_remote_scrub_v1
 // tool.result before step.end, so existing Kimi and Kimi Work rows may omit
 // per-message usage for tool-calling steps. Re-parsing attaches the trailing
 // step usage to the assistant tool-call message.)
-const dataVersion = 80
+// (81: Kiro CLI companion metering reparse. Legacy JSONL sessions carry
+// per-turn credit totals in the companion .json under
+// session_state.conversation_metadata.user_turn_metadatas[].metering_usage.
+// Re-parsing emits usage_events with cost_microdollars from the fixed
+// conversion 1 Kiro credit = $0.02 so historical Kiro rows gain cost and
+// AI-credit accounting on the existing single cost dimension.)
+const dataVersion = 81
 
 const tokenCoverageRepairStatsKey = "token_coverage_repair_v1"
 

@@ -21,20 +21,36 @@ import (
 // reported by Copilot CLI shutdown records.
 const CopilotReportedCostSource = "copilot-reported"
 
-// aiCreditUSD is the USD value of one AI credit for agents whose cost
-// is denominated in AI credits (the AICreditsDenominated capability).
+// KiroReportedCostSource identifies cost derived from Kiro companion
+// metering_usage credits at the fixed conversion rate.
+const KiroReportedCostSource = "kiro-reported"
+
+// Default AI-credit scale for agents whose cost is denominated in AI
+// credits (Copilot-style): 1 credit = $0.01 = 10_000 microdollars.
 const microdollarsPerAICredit = 10_000
+
+// Kiro credit scale used when converting metering_usage into USD cost
+// and when reversing that cost back to display credits:
+// 1 Kiro credit = $0.02 = 20_000 microdollars.
+const kiroMicrodollarsPerAICredit = 20_000
 
 // AICreditsFromCost converts a USD cost into AI credits when the
 // agent's cost is denominated in AI credits, and returns 0 otherwise.
 // It is the single home of the credit conversion shared by the SQLite,
-// PostgreSQL, and DuckDB usage paths; a per-agent credit rate would
-// slot in here rather than at each accumulation site.
+// PostgreSQL, and DuckDB usage paths. Rates are agent-specific:
+// Copilot uses $0.01/credit; Kiro uses $0.02/credit.
 func AICreditsFromCost(agent string, cost money.Money) float64 {
 	if cost.Microdollars == 0 || !parser.AgentNameUsesAICredits(agent) {
 		return 0
 	}
-	return float64(cost.Microdollars) / microdollarsPerAICredit
+	return float64(cost.Microdollars) / float64(microdollarsPerAICreditForAgent(agent))
+}
+
+func microdollarsPerAICreditForAgent(agent string) int64 {
+	if agent == string(parser.AgentKiro) {
+		return kiroMicrodollarsPerAICredit
+	}
+	return microdollarsPerAICredit
 }
 
 // NoTokenData reports whether a daily-usage total carries neither token

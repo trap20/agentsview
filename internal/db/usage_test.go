@@ -4173,6 +4173,8 @@ func TestAICreditsFromCost(t *testing.T) {
 		want  float64
 	}{
 		{"copilot converts at a cent per credit", "copilot", money.MustParseDollars("0.42"), 42},
+		{"kiro converts at two cents per credit", "kiro", money.MustParseDollars("0.02"), 1},
+		{"kiro fractional credits", "kiro", money.Money{Microdollars: 2600}, 0.13},
 		{"zero cost yields zero credits", "copilot", money.Money{}, 0},
 		{"non-credit agent yields zero", "claude", money.MustParseDollars("3.5"), 0},
 		{"unknown agent yields zero", "unknown-agent", money.MustParseDollars("3.5"), 0},
@@ -4183,6 +4185,54 @@ func TestAICreditsFromCost(t *testing.T) {
 				AICreditsFromCost(tc.agent, tc.cost), 1e-9)
 		})
 	}
+}
+
+func TestGetSessionUsage_KiroCreditsAsCost(t *testing.T) {
+	// Kiro metering is stored as ordinary usage_events cost at
+	// 1 credit = $0.02; AI credits reverse that rate on read.
+	d := testDB(t)
+	ctx := context.Background()
+
+	insertSession(t, d, "kiro:sess", "proj", func(s *Session) {
+		s.Agent = "kiro"
+		s.StartedAt = new("2026-05-20T10:00:00Z")
+	})
+	ord0, ord2 := 0, 2
+	// 0.04 + 0.06 credits → $0.0008 + $0.0012 = $0.002
+	c1 := money.Money{Microdollars: 800}
+	c2 := money.Money{Microdollars: 1200}
+	require.NoError(t, d.ReplaceSessionUsageEvents("kiro:sess", []UsageEvent{
+		{
+			MessageOrdinal: &ord0,
+			Source:         "kiro-metering",
+			Model:          "claude-sonnet-4",
+			Cost:           &c1,
+			CostStatus:     "exact",
+			CostSource:     KiroReportedCostSource,
+			OccurredAt:     "2026-05-20T10:00:30Z",
+			DedupKey:       "kiro-credits:kiro:sess:0",
+		},
+		{
+			MessageOrdinal: &ord2,
+			Source:         "kiro-metering",
+			Model:          "claude-sonnet-4",
+			Cost:           &c2,
+			CostStatus:     "exact",
+			CostSource:     KiroReportedCostSource,
+			OccurredAt:     "2026-05-20T10:01:30Z",
+			DedupKey:       "kiro-credits:kiro:sess:1",
+		},
+	}))
+
+	u, err := d.GetSessionUsage(ctx, "kiro:sess", true)
+	require.NoError(t, err)
+	require.NotNil(t, u)
+	assert.True(t, u.HasCost)
+	assert.Equal(t, money.Money{Microdollars: 2000}, u.Cost)
+	assert.InDelta(t, 0.10, u.AICredits, 1e-9)
+	require.Len(t, u.Breakdown, 2)
+	assert.Equal(t, money.Money{Microdollars: 800}, u.Breakdown[0].Cost)
+	assert.Equal(t, money.Money{Microdollars: 1200}, u.Breakdown[1].Cost)
 }
 
 // TestGetDailyUsage_KimiAliasPricing proves Kimi alias pricing end to end on
