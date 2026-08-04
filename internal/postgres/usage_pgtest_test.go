@@ -1513,3 +1513,54 @@ func TestStoreGetSessionUsage_CopilotUnpricedNoCost(t *testing.T) {
 	assert.Zero(t, u.Cost, "Cost should be zero when unpriced")
 	assert.Equal(t, 0.0, u.AICredits, "AICredits should be 0 when unpriced")
 }
+
+// TestStoreGetSessionUsage_KiroCreditsAsCost mirrors
+// internal/db.TestGetSessionUsage_KiroCreditsAsCost on PostgreSQL.
+// Kiro metering stores ordinary per-turn costs at 1 credit = $0.02
+// (cost_source kiro-reported). AICredits must reverse at that rate,
+// not Copilot's $0.01: $0.002 total is 0.10 credits, not 0.20.
+func TestStoreGetSessionUsage_KiroCreditsAsCost(t *testing.T) {
+	_, store := prepareUsageSchema(t, "agentsview_kiro_credits_test")
+
+	ctx := context.Background()
+	_, err := store.DB().ExecContext(ctx, `
+		INSERT INTO sessions (
+			id, machine, project, agent, started_at,
+			message_count, user_message_count
+		) VALUES (
+			'kiro:sess', 'test-machine', 'proj', 'kiro',
+			'2026-05-20T10:00:00Z'::timestamptz, 3, 2
+		)`)
+	require.NoError(t, err, "insert session")
+
+	// 0.04 + 0.06 credits → $0.0008 + $0.0012 = $0.002 (no token
+	// columns: metering is cost-only).
+	_, err = store.DB().ExecContext(ctx, `
+		INSERT INTO usage_events (
+			session_id, message_ordinal, source, model,
+			cost_microdollars, cost_status, cost_source,
+			occurred_at, dedup_key
+		) VALUES
+			('kiro:sess', 0, 'kiro-metering', 'claude-sonnet-4',
+			 800, 'exact', 'kiro-reported',
+			 '2026-05-20T10:00:30Z'::timestamptz,
+			 'kiro-credits:kiro:sess:0'),
+			('kiro:sess', 2, 'kiro-metering', 'claude-sonnet-4',
+			 1200, 'exact', 'kiro-reported',
+			 '2026-05-20T10:01:30Z'::timestamptz,
+			 'kiro-credits:kiro:sess:1')`)
+	require.NoError(t, err, "insert kiro metering events")
+
+	u, err := store.GetSessionUsage(ctx, "kiro:sess", true)
+	require.NoError(t, err, "GetSessionUsage")
+	require.NotNil(t, u, "usage is nil")
+	assert.True(t, u.HasCost)
+	assert.Equal(t, money.Money{Microdollars: 2000}, u.Cost)
+	assert.Equal(t, export.CostSourceReported, u.CostSource)
+	// $0.002 / $0.02 per credit = 0.10. Using Copilot's $0.01 rate
+	// would wrongly yield 0.20.
+	assert.InDelta(t, 0.10, u.AICredits, 1e-9)
+	require.Len(t, u.Breakdown, 2)
+	assert.Equal(t, money.Money{Microdollars: 800}, u.Breakdown[0].Cost)
+	assert.Equal(t, money.Money{Microdollars: 1200}, u.Breakdown[1].Cost)
+}
