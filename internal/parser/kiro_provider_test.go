@@ -46,6 +46,7 @@ func TestKiroProviderSourceMethods(t *testing.T) {
 	assert.Equal(t, root, plan.Roots[0].Path)
 	assert.False(t, plan.Roots[0].Recursive)
 	assert.Contains(t, plan.Roots[0].IncludeGlobs, "*.jsonl")
+	assert.Contains(t, plan.Roots[0].IncludeGlobs, "*.json")
 	assert.Contains(t, plan.Roots[0].IncludeGlobs, kiroSQLiteDBName)
 	assert.Contains(t, plan.Roots[0].IncludeGlobs, kiroSQLiteDBName+"-*")
 

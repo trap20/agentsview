@@ -2,9 +2,11 @@ package parser
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -275,8 +277,9 @@ func (p *kiroProvider) parseLegacyJSONL(
 	return ParseOutcome{
 		Results: []ParseResultOutcome{{
 			Result: ParseResult{
-				Session:  *sess,
-				Messages: msgs,
+				Session:     *sess,
+				Messages:    msgs,
+				UsageEvents: sess.UsageEvents,
 			},
 			DataVersion: DataVersionCurrent,
 		}},
@@ -382,10 +385,15 @@ func (s kiroSourceSet) WatchPlan(context.Context) (WatchPlan, error) {
 	roots := make([]WatchRoot, 0, len(s.roots))
 	for _, root := range s.roots {
 		roots = append(roots, WatchRoot{
-			Path:         root,
-			Recursive:    false,
-			IncludeGlobs: []string{"*.jsonl", kiroSQLiteDBName, kiroSQLiteDBName + "-*"},
-			DebounceKey:  string(AgentKiro) + ":root:" + root,
+			Path:      root,
+			Recursive: false,
+			// Companion .json carries per-turn credit metering and often
+			// flushes after the JSONL turn ends, so it must be watched.
+			IncludeGlobs: []string{
+				"*.jsonl", "*.json",
+				kiroSQLiteDBName, kiroSQLiteDBName + "-*",
+			},
+			DebounceKey: string(AgentKiro) + ":root:" + root,
 		})
 	}
 	return WatchPlan{Roots: roots}, nil
@@ -623,7 +631,41 @@ func (s kiroSourceSet) Fingerprint(
 		return SourceFingerprint{}, err
 	}
 	fingerprint.Hash = hash
+	// Fold companion .json so metering-only updates re-parse.
+	if err := foldKiroCompanionFingerprint(src.Path, &fingerprint); err != nil {
+		return SourceFingerprint{}, err
+	}
 	return fingerprint, nil
+}
+
+// foldKiroCompanionFingerprint folds the companion metadata file into a
+// legacy JSONL fingerprint so credit metering changes invalidate freshness.
+func foldKiroCompanionFingerprint(
+	jsonlPath string, fingerprint *SourceFingerprint,
+) error {
+	companion := kiroCompanionJSONPath(jsonlPath)
+	info, err := siblingMetadataFileInfo(companion)
+	if err != nil {
+		return err
+	}
+	if info == nil {
+		return nil
+	}
+	fingerprint.Size += info.Size()
+	if mtime := info.ModTime().UnixNano(); mtime > fingerprint.MTimeNS {
+		fingerprint.MTimeNS = mtime
+	}
+	// Re-hash transcript+companion so a metering-only companion rewrite
+	// changes Hash even when mtime resolution is coarse.
+	h := sha256.New()
+	_, _ = io.WriteString(h, fingerprint.Hash)
+	if err := addSiblingMetadataFingerprintPart(
+		h, "companion", companion, info,
+	); err != nil {
+		return err
+	}
+	fingerprint.Hash = fmt.Sprintf("%x", h.Sum(nil))
+	return nil
 }
 
 func (s kiroSourceSet) sourceFromRef(source SourceRef) (kiroSource, bool) {
@@ -679,6 +721,11 @@ func (s kiroSourceSet) sourceRefForChangedPath(root, path string) (SourceRef, bo
 	}
 	root = filepath.Clean(root)
 	path = filepath.Clean(path)
+	// Companion metadata change: re-parse the paired JSONL so credit
+	// metering updates without waiting for a transcript rewrite.
+	if jsonl, ok := kiroJSONLFromCompanionPath(root, path); ok {
+		return s.newSourceRef(root, jsonl, "", "", kiroSourceLegacyJSONL), true
+	}
 	if kiroLegacyPathUnderRoot(root, path) {
 		return s.newSourceRef(root, path, "", "", kiroSourceLegacyJSONL), true
 	}
@@ -692,6 +739,25 @@ func (s kiroSourceSet) sourceRefForChangedPath(root, path string) (SourceRef, bo
 		return s.newSourceRef(root, dbPath, dbPath, "", kiroSourceSQLiteDB), true
 	}
 	return SourceRef{}, false
+}
+
+// kiroJSONLFromCompanionPath maps a legacy companion <id>.json path to
+// the paired <id>.jsonl when it sits directly under the Kiro root.
+func kiroJSONLFromCompanionPath(root, path string) (string, bool) {
+	rel, ok := relUnder(filepath.Clean(root), filepath.Clean(path))
+	if !ok || strings.Contains(rel, string(filepath.Separator)) {
+		return "", false
+	}
+	if !strings.HasSuffix(rel, ".json") || strings.HasSuffix(rel, ".jsonl") {
+		return "", false
+	}
+	// data.sqlite3 and other non-session JSON files are not companions.
+	base := filepath.Base(rel)
+	if base == kiroSQLiteDBName || !strings.HasSuffix(base, ".json") {
+		return "", false
+	}
+	jsonl := strings.TrimSuffix(path, ".json") + ".jsonl"
+	return jsonl, true
 }
 
 func (s kiroSourceSet) currentSessionIDs() map[string]struct{} {
@@ -784,10 +850,11 @@ func kiroProviderCapabilities() Capabilities {
 	return Capabilities{
 		Source: source,
 		Content: ContentCapabilities{
-			FirstMessage: CapabilitySupported,
-			Cwd:          CapabilitySupported,
-			ToolCalls:    CapabilitySupported,
-			ToolResults:  CapabilitySupported,
+			FirstMessage:         CapabilitySupported,
+			Cwd:                  CapabilitySupported,
+			ToolCalls:            CapabilitySupported,
+			ToolResults:          CapabilitySupported,
+			AggregateUsageEvents: CapabilitySupported,
 		},
 		Sync: ProviderSyncSemantics{
 			UnchangedResults: UnchangedResultMTime,

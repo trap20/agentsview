@@ -679,7 +679,7 @@ agentsview session usage <id> [--format json]
 | `cost`                | Model-pricing estimate as an integer microdollar object; zero when `has_cost` is `false` |
 | `has_cost`            | `false` if any contributing row is unpriced — never reports a partial total as complete |
 | `cost_source`         | Omitted without a complete cost; `reported` for an authoritative session total, otherwise `computed`, `reported`, or `mixed` for the contributing rows |
-| `ai_credits`          | Omitted unless the priced agent uses AI Credits; derived from `cost_usd` at 100 credits per dollar |
+| `ai_credits`          | Omitted unless the priced agent uses AI Credits; derived from `cost_usd` (Copilot: 100 credits per dollar; Kiro: 50 credits per dollar / $0.02 per credit) |
 | `models`              | Models with contributing usage, sorted by model name                    |
 | `unpriced_models`     | Omitted from JSON when empty; lists models seen but missing from pricing |
 | `breakdown_count`     | Number of per-step usage rows in the session; always populated       |

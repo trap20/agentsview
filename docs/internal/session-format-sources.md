@@ -829,11 +829,19 @@ Grok section and remove the explicit registry exception in the coverage test.
   cover the newer `conversations_v2` writer.
 
 - **Usage and cost:** JSONL events contain no model, token, cache, credit, or
-  USD fields. The companion state can contain model/window metadata, context
-  percentage, and per-turn credit metering; the recorded Kiro 2.5.1 evidence
-  found input/output counters present but zero and no cache split. Agentsview
-  currently consumes none of those sidecar usage fields, so it emits no Kiro
-  usage or cost metrics.
+  USD fields. The companion `.json` can contain model/window metadata and
+  per-turn credit metering under
+  `session_state.conversation_metadata.user_turn_metadatas[].metering_usage`
+  (`value` + `unit: "credit"`), plus model id/name under
+  `session_state.rts_model_state.model_info`. Agentsview binds each metadata
+  entry to the matching JSONL `Prompt` turn by index, sums credit lines per
+  turn, and stores them as `usage_events` cost at the fixed conversion **1
+  Kiro credit = $0.02** (`cost_source` `kiro-reported`). Empty
+  `metering_usage` arrays are treated as unmetered (no synthetic zeros).
+  Token counters are not consumed (Kiro remains no-per-message-token-data).
+  The newer SQLite `conversations_v2` generation has no confirmed credit
+  metering path yet. Independent public samples (codeburn fixtures; Kiro
+  issue #9461, 2026-06) corroborate the companion shape; checked 2026-08-04.
 
 - **Agentsview:** `internal/parser/kiro.go`, `internal/parser/kiro_sqlite.go`,
   and `internal/parser/kiro_provider.go`; both generations must remain

@@ -541,6 +541,10 @@ var Registry = []AgentDef{
 		},
 		IDPrefix:  "kiro:",
 		FileBased: true,
+		Usage: UsageCapabilities{
+			NoPerMessageTokenData: true,
+			AICreditsDenominated:  true,
+		},
 	},
 	{
 		Type:        AgentKiroIDE,

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/tidwall/gjson"
+	"go.kenn.io/agentsview/internal/money"
 )
 
 // Kiro JSONL message kinds.
@@ -26,6 +27,38 @@ type kiroMeta struct {
 	Title     string `json:"title"`
 	CreatedAt string `json:"created_at"`
 	UpdatedAt string `json:"updated_at"`
+}
+
+// kiroMeteringSource identifies usage events derived from companion
+// session_state.conversation_metadata.user_turn_metadatas metering.
+const kiroMeteringSource = "kiro-metering"
+
+// kiroReportedCostSource stamps cost derived from metering_usage credits
+// at the fixed conversion 1 Kiro credit = $0.02.
+const kiroReportedCostSource = "kiro-reported"
+
+// kiroMicrodollarsPerCredit is the USD encoding for one Kiro credit
+// ($0.02 = 20_000 microdollars). Agentsview has a single cost dimension;
+// this rate converts native credits into cost_microdollars.
+const kiroMicrodollarsPerCredit = 20_000
+
+// kiroCompanionJSONPath returns the companion metadata path for a
+// legacy Kiro JSONL transcript.
+func kiroCompanionJSONPath(jsonlPath string) string {
+	return strings.TrimSuffix(jsonlPath, ".jsonl") + ".json"
+}
+
+// kiroTurnMetering is one user turn's summed credit total from the sidecar.
+type kiroTurnMetering struct {
+	Credits    float64
+	OccurredAt string
+}
+
+// kiroSidecarUsage holds model and per-turn credit metering extracted
+// from a companion .json without fully unmarshaling conversation state.
+type kiroSidecarUsage struct {
+	Model string
+	Turns []kiroTurnMetering
 }
 
 // discoverLegacyJSONL finds all .jsonl session files under a Kiro
@@ -88,7 +121,7 @@ func KiroSessionIDFromPath(jsonlPath string) string {
 // loadKiroMeta reads the companion .json metadata file for a
 // session JSONL file.
 func loadKiroMeta(jsonlPath string) *kiroMeta {
-	jsonPath := strings.TrimSuffix(jsonlPath, ".jsonl") + ".json"
+	jsonPath := kiroCompanionJSONPath(jsonlPath)
 	data, err := os.ReadFile(jsonPath)
 	if err != nil {
 		return nil
@@ -98,6 +131,123 @@ func loadKiroMeta(jsonlPath string) *kiroMeta {
 		return nil
 	}
 	return &m
+}
+
+// loadKiroSidecarUsage extracts model and per-turn credit metering from
+// the companion .json via gjson so large conversation blobs stay unparsed.
+func loadKiroSidecarUsage(jsonlPath string) kiroSidecarUsage {
+	jsonPath := kiroCompanionJSONPath(jsonlPath)
+	data, err := os.ReadFile(jsonPath)
+	if err != nil {
+		return kiroSidecarUsage{}
+	}
+	return parseKiroSidecarUsage(data)
+}
+
+func parseKiroSidecarUsage(data []byte) kiroSidecarUsage {
+	root := gjson.ParseBytes(data)
+	model := root.Get("session_state.rts_model_state.model_info.model_id").Str
+	if model == "" {
+		model = root.Get("session_state.rts_model_state.model_info.model_name").Str
+	}
+	model = normalizeKiroModel(model)
+
+	var turns []kiroTurnMetering
+	root.Get("session_state.conversation_metadata.user_turn_metadatas").
+		ForEach(func(_, turn gjson.Result) bool {
+			var sum float64
+			hasCredit := false
+			turn.Get("metering_usage").ForEach(func(_, entry gjson.Result) bool {
+				unit := entry.Get("unit").Str
+				if unit != "" && unit != "credit" {
+					return true
+				}
+				if !entry.Get("value").Exists() {
+					return true
+				}
+				sum += entry.Get("value").Float()
+				hasCredit = true
+				return true
+			})
+			// Empty metering_usage means the turn is still in flight or
+			// unmetered; do not emit a zero credit row.
+			if !hasCredit || sum <= 0 {
+				turns = append(turns, kiroTurnMetering{})
+				return true
+			}
+			turns = append(turns, kiroTurnMetering{
+				Credits:    sum,
+				OccurredAt: turn.Get("end_timestamp").Str,
+			})
+			return true
+		})
+	return kiroSidecarUsage{Model: model, Turns: turns}
+}
+
+func normalizeKiroModel(model string) string {
+	model = strings.TrimSpace(model)
+	if model == "" || strings.EqualFold(model, "auto") {
+		return "kiro"
+	}
+	return model
+}
+
+// kiroCostFromCredits converts a Kiro credit quantity into USD cost at
+// the fixed rate 1 credit = $0.02.
+func kiroCostFromCredits(credits float64) money.Money {
+	if credits <= 0 {
+		return money.Money{}
+	}
+	return money.Money{
+		Microdollars: int64(credits*float64(kiroMicrodollarsPerCredit) + 0.5),
+	}
+}
+
+// kiroCreditUsageEvents builds one usage event per metered user Prompt turn.
+// promptOrdinals lists the message ordinal of each Prompt in order; turn i
+// binds to promptOrdinals[i] when both slices have that index. Credits are
+// stored as Cost (USD at $0.02/credit) so they share the single cost path.
+func kiroCreditUsageEvents(
+	sessionID string,
+	promptOrdinals []int,
+	usage kiroSidecarUsage,
+) []ParsedUsageEvent {
+	if len(usage.Turns) == 0 || len(promptOrdinals) == 0 {
+		return nil
+	}
+	n := len(usage.Turns)
+	if len(promptOrdinals) < n {
+		n = len(promptOrdinals)
+	}
+	model := usage.Model
+	if model == "" {
+		model = "kiro"
+	}
+	var events []ParsedUsageEvent
+	for i := 0; i < n; i++ {
+		turn := usage.Turns[i]
+		if turn.Credits <= 0 {
+			continue
+		}
+		cost := kiroCostFromCredits(turn.Credits)
+		if cost.Microdollars <= 0 {
+			continue
+		}
+		ord := promptOrdinals[i]
+		c := cost
+		events = append(events, ParsedUsageEvent{
+			SessionID:      sessionID,
+			MessageOrdinal: &ord,
+			Source:         kiroMeteringSource,
+			Model:          model,
+			Cost:           &c,
+			CostStatus:     "exact",
+			CostSource:     kiroReportedCostSource,
+			OccurredAt:     turn.OccurredAt,
+			DedupKey:       fmt.Sprintf("kiro-credits:%s:%d", sessionID, i),
+		})
+	}
+	return events
 }
 
 // parseLegacySession parses a Kiro CLI session from its JSONL file.
@@ -123,6 +273,7 @@ func (p *kiroProvider) parseLegacySession(
 	lr := newLineReader(f, maxLineSize)
 	defer releaseLineReader(lr)
 	var messages []ParsedMessage
+	var promptOrdinals []int
 	var firstMessage string
 	ordinal := 0
 
@@ -149,6 +300,7 @@ func (p *kiroProvider) parseLegacySession(
 					strings.ReplaceAll(content, "\n", " "), 300,
 				)
 			}
+			promptOrdinals = append(promptOrdinals, ordinal)
 			messages = append(messages, ParsedMessage{
 				Ordinal:       ordinal,
 				Role:          RoleUser,
@@ -264,6 +416,12 @@ func (p *kiroProvider) parseLegacySession(
 			Size:  info.Size(),
 			Mtime: info.ModTime().UnixNano(),
 		},
+	}
+
+	// Per-turn credit metering lives in the companion .json, not the JSONL.
+	sidecar := loadKiroSidecarUsage(path)
+	if events := kiroCreditUsageEvents(sessionID, promptOrdinals, sidecar); len(events) > 0 {
+		sess.UsageEvents = events
 	}
 
 	return sess, messages, nil

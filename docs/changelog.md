@@ -5,6 +5,14 @@ description: Release history for AgentsView
 
 ## Unreleased
 
+**New features**
+
+- Account for **Kiro CLI** per-turn credit metering from the companion session
+  `.json` (`metering_usage`). Credits are stored on the existing usage cost
+  path at **1 Kiro credit = $0.02**, joined to Prompt turns by index. Companion
+  `.json` changes are watched and fingerprinted so metering updates re-sync.
+  Existing Kiro archives reparse on the data-version 81 bump.
+
 ---
 
 ## 0.40.1
